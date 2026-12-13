@@ -84,7 +84,7 @@ new=$(code "$BASE_URL/testdir2/world.txt"); old=$(code "$BASE_URL/testdir/world.
   || fail "dir move -> $c (new=$new old=$old)"
 
 echo "==> 10. Ranged PUT is refused and leaves the object intact"
-c=$(code -X PUT -H 'Content-Range: bytes 0-1/15' --data-binary 'ab' "$BASE_URL/testdir2/world.txt")
+c=$(code -X PUT -H 'Content-Range: bytes 0-1/16' --data-binary 'ab' "$BASE_URL/testdir2/world.txt")
 body="$(curl -skL "${AUTH[@]}" "$BASE_URL/testdir2/world.txt")"
 [[ "$c" == "501" && "$body" == "hello r2 webdav" ]] && pass "ranged put -> $c" \
   || fail "ranged put -> $c (content: $body)"

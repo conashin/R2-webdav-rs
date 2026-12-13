@@ -70,6 +70,7 @@ impl std::fmt::Debug for R2File {
         f.debug_struct("R2File")
             .field("key", &self.key)
             .field("is_write", &self.is_write)
+            .field("partial", &self.partial)
             .finish()
     }
 }
@@ -195,6 +196,9 @@ impl DavFile for R2File {
 
     fn write_buf(&mut self, mut buf: Box<dyn Buf + Send>) -> FsFuture<'_, ()> {
         Box::pin(async move {
+            if self.partial {
+                return Err(FsError::NotImplemented);
+            }
             let bytes = buf.copy_to_bytes(buf.remaining());
             self.write_bytes(bytes).await
         })
@@ -315,7 +319,45 @@ impl Drop for R2File {
 
 #[cfg(test)]
 mod tests {
-    use super::{part_size, MAX_PARTS, MIB, MIN_PART_SIZE};
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use dav_server::fs::{DavFile, FsError};
+
+    use super::{part_size, R2File, MAX_PARTS, MIB, MIN_PART_SIZE, R2};
+    use crate::config::Config;
+
+    /// A client that is never contacted: the calls under test must fail
+    /// before any request is made.
+    fn offline_r2() -> Arc<R2> {
+        Arc::new(R2::new(&Config {
+            endpoint: "http://127.0.0.1:9".to_string(),
+            access_key_id: "ak".to_string(),
+            secret_access_key: "sk".to_string(),
+            bucket: "bucket".to_string(),
+            username: "u".to_string(),
+            password: "p".to_string(),
+            bind_addr: "127.0.0.1:0".to_string(),
+            public_base_url: None,
+            max_connections: 1,
+            idle_timeout: std::time::Duration::from_secs(1),
+        }))
+    }
+
+    #[tokio::test]
+    async fn partial_writes_are_refused_without_touching_r2() {
+        let mut file = R2File::new_write(offline_r2(), "k".to_string(), true, None);
+        assert_eq!(
+            file.write_bytes(Bytes::from_static(b"ab")).await,
+            Err(FsError::NotImplemented)
+        );
+        assert_eq!(
+            file.write_buf(Box::new(Bytes::from_static(b"ab"))).await,
+            Err(FsError::NotImplemented)
+        );
+        // An empty-bodied ranged PUT reaches flush directly.
+        assert_eq!(file.flush().await, Err(FsError::NotImplemented));
+    }
 
     /// Total bytes that fit in `MAX_PARTS` parts for a given size hint.
     fn capacity(expected: Option<u64>) -> u64 {

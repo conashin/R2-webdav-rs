@@ -1,4 +1,5 @@
 use std::env;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
@@ -22,20 +23,42 @@ pub struct Config {
     /// Maximum number of simultaneously open client connections. Further
     /// connections wait in the kernel accept backlog until a slot frees up.
     pub max_connections: usize,
+    /// How long a connection may sit without a complete request head: both a
+    /// client trickling its headers (Slowloris) and an idle keep-alive
+    /// connection waiting for its next request.
+    pub idle_timeout: Duration,
 }
 
 /// Default for `MAX_CONNECTIONS`. Kept well under the common 1024 soft fd
 /// limit, leaving room for the outbound connections to R2.
 const DEFAULT_MAX_CONNECTIONS: usize = 512;
 
-fn parse_max_connections(raw: Option<&str>) -> Result<usize> {
+/// `tokio::sync::Semaphore::new` panics above this; reject it at startup.
+const MAX_MAX_CONNECTIONS: usize = tokio::sync::Semaphore::MAX_PERMITS;
+
+/// Default for `IDLE_TIMEOUT_SECS`. Longer than the idle keep-alive of common
+/// reverse proxies (nginx upstream: 60 s), so the proxy closes an idle
+/// connection first and never reuses one this server is about to drop.
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 75;
+
+/// Upper bound for `IDLE_TIMEOUT_SECS` (one day); keeps the timer arithmetic
+/// far from overflow.
+const MAX_IDLE_TIMEOUT_SECS: u64 = 86_400;
+
+/// Parse an optional positive integer setting in `1..=max`. Unset means
+/// `default`; anything else that is not a number in range is a config error.
+fn parse_positive(key: &str, raw: Option<&str>, default: u64, max: u64) -> Result<u64> {
     let Some(raw) = raw else {
-        return Ok(DEFAULT_MAX_CONNECTIONS);
+        return Ok(default);
     };
-    match raw.trim().parse::<usize>() {
-        Ok(n) if n > 0 => Ok(n),
-        _ => anyhow::bail!("MAX_CONNECTIONS must be a positive integer, got {raw:?}"),
+    match raw.trim().parse::<u64>() {
+        Ok(n) if (1..=max).contains(&n) => Ok(n),
+        _ => anyhow::bail!("{key} must be an integer between 1 and {max}, got {raw:?}"),
     }
+}
+
+fn positive_env(key: &str, default: u64, max: u64) -> Result<u64> {
+    parse_positive(key, env::var(key).ok().as_deref(), default, max)
 }
 
 fn required(key: &str) -> Result<String> {
@@ -76,27 +99,37 @@ impl Config {
                 .ok()
                 .map(|s| s.trim().trim_end_matches('/').to_string())
                 .filter(|s| !s.is_empty()),
-            max_connections: parse_max_connections(env::var("MAX_CONNECTIONS").ok().as_deref())?,
+            max_connections: positive_env(
+                "MAX_CONNECTIONS",
+                DEFAULT_MAX_CONNECTIONS as u64,
+                MAX_MAX_CONNECTIONS as u64,
+            )? as usize,
+            idle_timeout: Duration::from_secs(positive_env(
+                "IDLE_TIMEOUT_SECS",
+                DEFAULT_IDLE_TIMEOUT_SECS,
+                MAX_IDLE_TIMEOUT_SECS,
+            )?),
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_max_connections, required, DEFAULT_MAX_CONNECTIONS};
+    use super::{parse_positive, required};
     use std::env;
 
     #[test]
-    fn max_connections_default_and_validation() {
-        assert_eq!(
-            parse_max_connections(None).unwrap(),
-            DEFAULT_MAX_CONNECTIONS
-        );
-        assert_eq!(parse_max_connections(Some(" 64 ")).unwrap(), 64);
-        // 0 would block every connection forever; reject it at startup.
-        assert!(parse_max_connections(Some("0")).is_err());
-        assert!(parse_max_connections(Some("many")).is_err());
-        assert!(parse_max_connections(Some("")).is_err());
+    fn positive_setting_default_and_validation() {
+        let parse = |raw| parse_positive("KEY", raw, 512, 1000);
+        assert_eq!(parse(None).unwrap(), 512);
+        assert_eq!(parse(Some(" 64 ")).unwrap(), 64);
+        assert_eq!(parse(Some("1000")).unwrap(), 1000);
+        // 0 would block every connection (or time out instantly); above the
+        // maximum would panic later. Both must be clean startup errors.
+        assert!(parse(Some("0")).is_err());
+        assert!(parse(Some("1001")).is_err());
+        assert!(parse(Some("many")).is_err());
+        assert!(parse(Some("")).is_err());
     }
 
     // Each test uses a unique env var name so the default parallel test runner

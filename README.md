@@ -39,6 +39,7 @@ cargo build --release
 | `BIND_ADDR`            | no       | Listen address; default `0.0.0.0:4918`.                            |
 | `R2_PUBLIC_BASE_URL`   | no       | Public base URL for the bucket. When set, file `GET`s are answered with a `302` redirect here (see [GET redirects](#get-redirects)). Empty/unset disables it. |
 | `MAX_CONNECTIONS`      | no       | Max simultaneous client connections; default `512`. Extra connections wait in the kernel backlog. |
+| `IDLE_TIMEOUT_SECS`    | no       | Seconds a connection may wait for a complete request head, including idle keep-alive; default `75`. |
 | `RUST_LOG`             | no       | Log filter, e.g. `info`, `r2_webdav=debug`.                        |
 
 \* Provide **either** `R2_ENDPOINT` or `R2_ACCOUNT_ID`.
@@ -167,8 +168,14 @@ through the server.
 - R2 objects can only be replaced whole, so partial writes — `PUT` with `Content-Range`
   and SabreDAV-style `PATCH` (`X-Update-Range`) — are rejected with `501` instead of
   overwriting the object with the fragment.
-- A client has 30 s to send a complete request head; slower connections are closed.
-  Body streaming is not time-limited.
+- A connection that does not deliver a complete request head within `IDLE_TIMEOUT_SECS`
+  (default 75 s) is closed. This covers slow request heads and **idle keep-alive
+  connections** alike; body streaming is not time-limited. Behind a reverse proxy, keep
+  it above the proxy's upstream keep-alive timeout (nginx: 60 s) so the proxy never
+  reuses a connection this server is closing.
+- A file can only be moved or copied onto a file path: a `Destination` ending in `/`
+  is refused with `403`. `COPY`/`MOVE` with the bucket root as `Destination` is always
+  refused: overwriting the root would first delete every object in the bucket.
 - Locking uses a "fake" lock system (enough for macOS/Windows clients to work); locks are
   not persisted or enforced across processes.
 - An interrupted upload aborts its multipart upload to avoid orphaned parts, but configuring

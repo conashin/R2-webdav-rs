@@ -13,7 +13,7 @@ use futures_util::stream::{self, StreamExt};
 use super::client::R2;
 use super::file::R2File;
 use super::meta::{to_system_time, R2DirEntry, R2MetaData};
-use super::{dir_key, file_key, path_to_key, public_url};
+use super::{dir_key, is_file_key, path_to_key, public_url};
 use crate::config::Config;
 
 /// Max in-flight server-side copies when moving/copying a directory tree.
@@ -269,9 +269,15 @@ impl DavFileSystem for R2FileSystem {
             // is a directory (dav-server appends the slash for collections);
             // its `dir/` marker object answers HEAD too, so it must not be
             // mistaken for a file or only the marker would be moved.
-            if !fk.ends_with('/') && self.r2.head_opt(&fk).await?.is_some() {
-                let tk = file_key(&tk);
-                self.r2.copy(&fk, tk).await?;
+            if is_file_key(&fk) && self.r2.head_opt(&fk).await?.is_some() {
+                // A file can only be moved onto a file path. `metadata()`
+                // resolves `dst/` as a directory only, so dav-server's
+                // Overwrite check never sees a file `dst` behind it; mapping
+                // `dst/` to `dst` here would overwrite that file unchecked.
+                if !is_file_key(&tk) {
+                    return Err(FsError::Forbidden);
+                }
+                self.r2.copy(&fk, &tk).await?;
                 self.r2.delete(&fk).await?;
                 return Ok(());
             }
@@ -279,9 +285,10 @@ impl DavFileSystem for R2FileSystem {
             // Directory: move every object under the prefix.
             let fprefix = dir_key(&fk);
             let tprefix = dir_key(&tk);
-            // Moving a directory into itself would copy objects on top of
-            // sources that are deleted afterwards.
-            if tprefix.starts_with(&fprefix) {
+            // Refuse to move the bucket root, or a directory into itself:
+            // dav-server only rejects source == destination, and such a move
+            // would copy objects over sources that are deleted afterwards.
+            if fprefix.is_empty() || tprefix.starts_with(&fprefix) {
                 return Err(FsError::Forbidden);
             }
             let objs = self.r2.list_all(&fprefix).await?;
@@ -314,8 +321,11 @@ impl DavFileSystem for R2FileSystem {
             let fk = path_to_key(from);
             let tk = path_to_key(to);
 
-            if !fk.ends_with('/') && self.r2.head_opt(&fk).await?.is_some() {
-                return self.r2.copy(&fk, file_key(&tk)).await;
+            if is_file_key(&fk) && self.r2.head_opt(&fk).await?.is_some() {
+                if !is_file_key(&tk) {
+                    return Err(FsError::Forbidden);
+                }
+                return self.r2.copy(&fk, &tk).await;
             }
 
             let fprefix = dir_key(&fk);

@@ -8,12 +8,11 @@ repository = "https://github.com/conashin/R2-webdav-rs"
 
 [dependencies]
 dav-server = "0.11"
-# Default features are off on purpose: the SDK's legacy `rustls` feature pulls in
-# hyper 0.14 / h2 0.3 / rustls 0.21 / rustls-webpki 0.101, none of which are used
-# at runtime (the default HTTPS client is the hyper 1 / rustls 0.23 stack) but
-# all of which carry unfixed advisories.
+# Default features are off on purpose: only the hyper 1 / rustls 0.23 HTTPS
+# client and the tokio runtime glue are needed. This drops the unused `sigv4a`
+# crypto crates and guards against the legacy hyper 0.14 / rustls 0.21 stack
+# (`legacy-https-client`; part of `default` before aws-sdk-s3 1.138) coming back.
 aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-smithy-runtime-api = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync", "signal"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful"] }

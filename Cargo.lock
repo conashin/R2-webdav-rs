@@ -1433,7 +1433,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aws-sdk-s3",
- "aws-smithy-runtime-api",
  "base64 0.22.1",
  "bytes",
  "dav-server",
