@@ -1,8 +1,7 @@
 //! Thin wrapper around the `aws-sdk-s3` client, configured for Cloudflare R2.
 
-use aws_config::BehaviorVersion;
 use aws_sdk_s3::config::{
-    Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation,
+    BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation,
 };
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{

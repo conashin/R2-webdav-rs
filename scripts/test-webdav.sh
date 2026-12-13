@@ -77,9 +77,21 @@ echo "==> 8. COPY world.txt -> copy.txt"
 c=$(code -X COPY -H "Destination: $BASE_URL/testdir/copy.txt" "$BASE_URL/testdir/world.txt")
 [[ "$c" =~ ^2 ]] && pass "copy -> $c" || fail "copy -> $c"
 
-echo "==> 9. DELETE test files and directory"
+echo "==> 9. MOVE directory testdir/ -> testdir2 (contents must follow)"
+c=$(code -X MOVE -H "Destination: $BASE_URL/testdir2" "$BASE_URL/testdir/")
+new=$(code "$BASE_URL/testdir2/world.txt"); old=$(code "$BASE_URL/testdir/world.txt")
+[[ "$c" =~ ^2 && "$new" =~ ^[23] && "$old" == "404" ]] && pass "dir move -> $c" \
+  || fail "dir move -> $c (new=$new old=$old)"
+
+echo "==> 10. Ranged PUT is refused and leaves the object intact"
+c=$(code -X PUT -H 'Content-Range: bytes 0-1/16' --data-binary 'ab' "$BASE_URL/testdir2/world.txt")
+body="$(curl -skL "${AUTH[@]}" "$BASE_URL/testdir2/world.txt")"
+[[ "$c" == "501" && "$body" == "hello r2 webdav" ]] && pass "ranged put -> $c" \
+  || fail "ranged put -> $c (content: $body)"
+
+echo "==> 11. DELETE test files and directory"
 code -X DELETE "$BASE_URL/test-big.bin"   >/dev/null
-code -X DELETE "$BASE_URL/testdir/"       >/dev/null
+code -X DELETE "$BASE_URL/testdir2/"      >/dev/null
 c=$(code "$BASE_URL/test-big.bin")
 [[ "$c" == "404" ]] && pass "deleted file now 404" || fail "expected 404 after delete, got $c"
 

@@ -22,6 +22,7 @@ impl std::fmt::Debug for R2File {
         f.debug_struct("R2File")
             .field("key", &self.key)
             .field("is_write", &self.is_write)
+            .field("partial", &self.partial)
             .finish()
     }
 }
@@ -30,6 +31,9 @@ pub struct R2File {
     r2: Arc<R2>,
     key: String,
     is_write: bool,
+    /// Opened for a write that does not replace the whole object (ranged or
+    /// appending PUT). R2 cannot do that, so every write/flush is refused.
+    partial: bool,
 
     // --- read state ---
     pos: u64,
@@ -62,6 +66,7 @@ impl R2File {
             r2,
             key,
             is_write: false,
+            partial: false,
             pos: 0,
             size,
             modified,
@@ -76,11 +81,12 @@ impl R2File {
         }
     }
 
-    pub fn new_write(r2: Arc<R2>, key: String) -> Self {
+    pub fn new_write(r2: Arc<R2>, key: String, partial: bool) -> Self {
         R2File {
             r2,
             key,
             is_write: true,
+            partial,
             pos: 0,
             size: 0,
             modified: None,
@@ -134,6 +140,9 @@ impl DavFile for R2File {
 
     fn write_buf(&mut self, mut buf: Box<dyn Buf + Send>) -> FsFuture<'_, ()> {
         Box::pin(async move {
+            if self.partial {
+                return Err(FsError::NotImplemented);
+            }
             let bytes = buf.copy_to_bytes(buf.remaining());
             self.write_bytes(bytes).await
         })
@@ -141,6 +150,9 @@ impl DavFile for R2File {
 
     fn write_bytes(&mut self, buf: Bytes) -> FsFuture<'_, ()> {
         Box::pin(async move {
+            if self.partial {
+                return Err(FsError::NotImplemented);
+            }
             self.written += buf.len() as u64;
             self.write_buf.extend_from_slice(&buf);
             while self.write_buf.len() >= PART_SIZE {
@@ -197,6 +209,11 @@ impl DavFile for R2File {
             if !self.is_write {
                 return Ok(());
             }
+            if self.partial {
+                // Never reached by a plain LOCK (it opens without flushing);
+                // a ranged PUT with an empty body must not truncate the object.
+                return Err(FsError::NotImplemented);
+            }
             if self.upload_id.is_some() {
                 if !self.write_buf.is_empty() {
                     let part = std::mem::take(&mut self.write_buf).freeze();
@@ -235,5 +252,48 @@ impl Drop for R2File {
                 let _ = r2.abort_multipart(&key, &upload_id).await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use dav_server::fs::{DavFile, FsError};
+
+    use super::{R2File, R2};
+    use crate::config::Config;
+
+    /// A client that is never contacted: the calls under test must fail
+    /// before any request is made.
+    fn offline_r2() -> Arc<R2> {
+        Arc::new(R2::new(&Config {
+            endpoint: "http://127.0.0.1:9".to_string(),
+            access_key_id: "ak".to_string(),
+            secret_access_key: "sk".to_string(),
+            bucket: "bucket".to_string(),
+            username: "u".to_string(),
+            password: "p".to_string(),
+            bind_addr: "127.0.0.1:0".to_string(),
+            public_base_url: None,
+            max_connections: 1,
+            idle_timeout: std::time::Duration::from_secs(1),
+        }))
+    }
+
+    #[tokio::test]
+    async fn partial_writes_are_refused_without_touching_r2() {
+        let mut file = R2File::new_write(offline_r2(), "k".to_string(), true);
+        assert_eq!(
+            file.write_bytes(Bytes::from_static(b"ab")).await,
+            Err(FsError::NotImplemented)
+        );
+        assert_eq!(
+            file.write_buf(Box::new(Bytes::from_static(b"ab"))).await,
+            Err(FsError::NotImplemented)
+        );
+        // An empty-bodied ranged PUT reaches flush directly.
+        assert_eq!(file.flush().await, Err(FsError::NotImplemented));
     }
 }
