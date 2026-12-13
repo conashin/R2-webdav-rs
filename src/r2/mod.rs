@@ -11,8 +11,8 @@ mod meta;
 
 pub use fs::R2FileSystem;
 
+use aws_sdk_s3::config::http::HttpResponse;
 use aws_sdk_s3::error::SdkError;
-use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use dav_server::davpath::DavPath;
 use dav_server::fs::FsError;
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
@@ -68,10 +68,10 @@ pub(crate) fn dir_key(key: &str) -> String {
     }
 }
 
-/// Strip any trailing slash so a key names a file object, never a directory
-/// marker (e.g. a `Destination: /a/b/` header when moving a file).
-pub(crate) fn file_key(key: &str) -> &str {
-    key.trim_end_matches('/')
+/// Whether a key can name a file object: not the bucket root and not a
+/// directory path (`dir/`). Matches what `R2FileSystem::open` accepts.
+pub(crate) fn is_file_key(key: &str) -> bool {
+    !key.is_empty() && !key.ends_with('/')
 }
 
 /// Build the public URL for an object key under `base`, percent-encoding the
@@ -82,7 +82,7 @@ pub(crate) fn public_url(base: &str, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{dir_key, file_key};
+    use super::{dir_key, is_file_key};
 
     #[test]
     fn dir_key_adds_exactly_one_trailing_slash() {
@@ -92,8 +92,9 @@ mod tests {
     }
 
     #[test]
-    fn file_key_never_names_a_directory_marker() {
-        assert_eq!(file_key("a/b"), "a/b");
-        assert_eq!(file_key("a/b/"), "a/b");
+    fn only_non_root_non_directory_keys_name_files() {
+        assert!(is_file_key("a/b"));
+        assert!(!is_file_key("a/b/"));
+        assert!(!is_file_key(""));
     }
 }
