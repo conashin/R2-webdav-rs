@@ -9,6 +9,7 @@ mod file;
 mod fs;
 mod meta;
 
+pub use file::drain_aborts;
 pub use fs::R2FileSystem;
 
 use aws_sdk_s3::error::SdkError;

@@ -14,9 +14,9 @@ dav-server = "0.11"
 # all of which carry unfixed advisories.
 aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-smithy-runtime-api = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync", "signal"] }
 hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful"] }
 http-body-util = "0.1"
 futures-util = "0.3"
 bytes = "1"

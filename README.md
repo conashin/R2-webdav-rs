@@ -8,8 +8,8 @@ A small, self-contained **WebDAV server written in Rust** that stores everything
   (the maintained successor of `webdav-handler-rs`).
 - Storage via R2's S3-compatible API, using the AWS SDK (`aws-sdk-s3`).
 - **Large downloads**: a single ranged, streamed `GET` per file (supports HTTP `Range`).
-- **Large uploads**: S3 **multipart upload** in 8 MiB parts — only one part is held in
-  memory at a time. Small files fall back to a single `PutObject`.
+- **Large uploads**: S3 **multipart upload** in parts of 8 MiB and up — only one part is
+  held in memory at a time. Small files fall back to a single `PutObject`.
 - HTTP Basic authentication (single user/password).
 
 ## How R2 is mapped to a filesystem
@@ -154,6 +154,16 @@ through the server.
 
 - Directory `COPY`/`MOVE` is implemented by copying each object under the prefix. Very large
   single objects are subject to R2's server-side `CopyObject` size limit.
+- A directory `MOVE` is not atomic (R2 has no rename). If a copy fails midway the
+  partial destination is removed again and the source is left intact; moving a directory
+  into itself is refused with `403`.
+- Multipart parts are 8 MiB for uploads up to ~78 GiB. Larger uploads use bigger parts so
+  they fit R2's 10,000-part limit: sized from `Content-Length` when the client sends it
+  (about 105 MiB per part for a 1 TiB file), otherwise doubling every 2,000 parts up to
+  128 MiB, which allows ~484 GiB for uploads of unknown length. A part is buffered in
+  memory, so very large uploads need correspondingly more RAM per upload.
+- On `SIGTERM`/Ctrl-C the server stops accepting, gives in-flight requests 7 s to finish,
+  then closes the rest and aborts their multipart uploads before exiting.
 - R2 objects can only be replaced whole, so partial writes — `PUT` with `Content-Range`
   and SabreDAV-style `PATCH` (`X-Update-Range`) — are rejected with `501` instead of
   overwriting the object with the fragment.

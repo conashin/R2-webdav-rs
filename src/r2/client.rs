@@ -9,7 +9,7 @@ use aws_sdk_s3::types::{
 };
 use aws_sdk_s3::Client;
 use bytes::Bytes;
-use dav_server::fs::FsResult;
+use dav_server::fs::{FsError, FsResult};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 
 use super::to_fs_err;
@@ -70,6 +70,35 @@ impl R2 {
             .send()
             .await
             .map_err(to_fs_err)
+    }
+
+    /// HEAD an object, mapping "does not exist" to `Ok(None)`. Any other
+    /// failure (network, 5xx, 403) stays an error, so callers never mistake a
+    /// transient fault for absence.
+    pub async fn head_opt(
+        &self,
+        key: &str,
+    ) -> FsResult<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
+        match self.head(key).await {
+            Ok(h) => Ok(Some(h)),
+            Err(FsError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether at least one object exists under `prefix`. Asks for a single
+    /// key, so the cost does not grow with the size of the directory.
+    pub async fn prefix_exists(&self, prefix: &str) -> FsResult<bool> {
+        let resp = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .max_keys(1)
+            .send()
+            .await
+            .map_err(to_fs_err)?;
+        Ok(!resp.contents().is_empty())
     }
 
     /// List a single directory level: `(files, sub-directory prefixes)`.
@@ -234,6 +263,10 @@ impl R2 {
 
     /// Delete many objects in as few requests as possible. R2's `DeleteObjects`
     /// accepts up to 1000 keys per request, so we chunk accordingly.
+    ///
+    /// `DeleteObjects` answers 200 even when individual keys could not be
+    /// deleted, listing them in the body; those are reported as a failure
+    /// rather than silently leaving objects behind.
     pub async fn delete_many(&self, keys: &[String]) -> FsResult<()> {
         for chunk in keys.chunks(1000) {
             let objects: Vec<ObjectIdentifier> = chunk
@@ -247,13 +280,24 @@ impl R2 {
                 .set_objects(Some(objects))
                 .build()
                 .map_err(|_| dav_server::fs::FsError::GeneralFailure)?;
-            self.client
+            let resp = self
+                .client
                 .delete_objects()
                 .bucket(&self.bucket)
                 .delete(delete)
                 .send()
                 .await
                 .map_err(to_fs_err)?;
+            let errors = resp.errors();
+            if !errors.is_empty() {
+                tracing::error!(
+                    failed = errors.len(),
+                    first_key = ?errors[0].key(),
+                    first_code = ?errors[0].code(),
+                    "R2 DeleteObjects left keys undeleted"
+                );
+                return Err(FsError::GeneralFailure);
+            }
         }
         Ok(())
     }
