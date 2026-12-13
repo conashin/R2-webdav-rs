@@ -13,7 +13,7 @@ use futures_util::stream::{self, StreamExt};
 use super::client::R2;
 use super::file::R2File;
 use super::meta::{to_system_time, R2DirEntry, R2MetaData};
-use super::{dir_key, path_to_key, public_url};
+use super::{dir_key, file_key, path_to_key, public_url};
 use crate::config::Config;
 
 /// Max in-flight server-side copies when moving/copying a directory tree.
@@ -99,7 +99,12 @@ impl DavFileSystem for R2FileSystem {
                 if options.create_new && self.r2.head(&key).await.is_ok() {
                     return Err(FsError::Exists);
                 }
-                Ok(Box::new(R2File::new_write(self.r2.clone(), key)) as Box<dyn DavFile>)
+                // R2 objects are immutable: only whole-object replacement is
+                // possible. Anything else (ranged / appending PUT) is flagged
+                // so the file refuses the write instead of clobbering the
+                // object with just the fragment.
+                let partial = options.append || !options.truncate;
+                Ok(Box::new(R2File::new_write(self.r2.clone(), key, partial)) as Box<dyn DavFile>)
             } else {
                 let head = self.r2.head(&key).await?;
                 let size = head.content_length().unwrap_or(0).max(0) as u64;
@@ -253,9 +258,13 @@ impl DavFileSystem for R2FileSystem {
             let fk = path_to_key(from);
             let tk = path_to_key(to);
 
-            // Single file: copy then delete the source.
-            if self.r2.head(&fk).await.is_ok() {
-                self.r2.copy(&fk, &tk).await?;
+            // Single file: copy then delete the source. A source ending in `/`
+            // is a directory (dav-server appends the slash for collections);
+            // its `dir/` marker object answers HEAD too, so it must not be
+            // mistaken for a file or only the marker would be moved.
+            if !fk.ends_with('/') && self.r2.head(&fk).await.is_ok() {
+                let tk = file_key(&tk);
+                self.r2.copy(&fk, tk).await?;
                 self.r2.delete(&fk).await?;
                 return Ok(());
             }
@@ -281,8 +290,8 @@ impl DavFileSystem for R2FileSystem {
             let fk = path_to_key(from);
             let tk = path_to_key(to);
 
-            if self.r2.head(&fk).await.is_ok() {
-                return self.r2.copy(&fk, &tk).await;
+            if !fk.ends_with('/') && self.r2.head(&fk).await.is_ok() {
+                return self.r2.copy(&fk, file_key(&tk)).await;
             }
 
             let fprefix = dir_key(&fk);

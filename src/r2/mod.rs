@@ -68,8 +68,32 @@ pub(crate) fn dir_key(key: &str) -> String {
     }
 }
 
+/// Strip any trailing slash so a key names a file object, never a directory
+/// marker (e.g. a `Destination: /a/b/` header when moving a file).
+pub(crate) fn file_key(key: &str) -> &str {
+    key.trim_end_matches('/')
+}
+
 /// Build the public URL for an object key under `base`, percent-encoding the
 /// key while preserving `/` path separators. `base` has no trailing slash.
 pub(crate) fn public_url(base: &str, key: &str) -> String {
     format!("{base}/{}", utf8_percent_encode(key, PUBLIC_URL_SET))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dir_key, file_key};
+
+    #[test]
+    fn dir_key_adds_exactly_one_trailing_slash() {
+        assert_eq!(dir_key(""), "");
+        assert_eq!(dir_key("a"), "a/");
+        assert_eq!(dir_key("a/b/"), "a/b/");
+    }
+
+    #[test]
+    fn file_key_never_names_a_directory_marker() {
+        assert_eq!(file_key("a/b"), "a/b");
+        assert_eq!(file_key("a/b/"), "a/b");
+    }
 }

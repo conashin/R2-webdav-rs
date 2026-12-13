@@ -8,12 +8,13 @@ repository = "https://github.com/conashin/R2-webdav-rs"
 
 [dependencies]
 dav-server = "0.11"
-aws-sdk-s3 = "1"
-aws-config = "1"
-aws-credential-types = "1"
-aws-smithy-types = "1"
+# Default features are off on purpose: the SDK's legacy `rustls` feature pulls in
+# hyper 0.14 / h2 0.3 / rustls 0.21 / rustls-webpki 0.101, none of which are used
+# at runtime (the default HTTPS client is the hyper 1 / rustls 0.23 stack) but
+# all of which carry unfixed advisories.
+aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-smithy-runtime-api = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server"] }
 http-body-util = "0.1"

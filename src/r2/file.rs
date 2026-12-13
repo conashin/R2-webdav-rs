@@ -30,6 +30,9 @@ pub struct R2File {
     r2: Arc<R2>,
     key: String,
     is_write: bool,
+    /// Opened for a write that does not replace the whole object (ranged or
+    /// appending PUT). R2 cannot do that, so every write/flush is refused.
+    partial: bool,
 
     // --- read state ---
     pos: u64,
@@ -62,6 +65,7 @@ impl R2File {
             r2,
             key,
             is_write: false,
+            partial: false,
             pos: 0,
             size,
             modified,
@@ -76,11 +80,12 @@ impl R2File {
         }
     }
 
-    pub fn new_write(r2: Arc<R2>, key: String) -> Self {
+    pub fn new_write(r2: Arc<R2>, key: String, partial: bool) -> Self {
         R2File {
             r2,
             key,
             is_write: true,
+            partial,
             pos: 0,
             size: 0,
             modified: None,
@@ -141,6 +146,9 @@ impl DavFile for R2File {
 
     fn write_bytes(&mut self, buf: Bytes) -> FsFuture<'_, ()> {
         Box::pin(async move {
+            if self.partial {
+                return Err(FsError::NotImplemented);
+            }
             self.written += buf.len() as u64;
             self.write_buf.extend_from_slice(&buf);
             while self.write_buf.len() >= PART_SIZE {
@@ -196,6 +204,11 @@ impl DavFile for R2File {
         Box::pin(async move {
             if !self.is_write {
                 return Ok(());
+            }
+            if self.partial {
+                // Never reached by a plain LOCK (it opens without flushing);
+                // a ranged PUT with an empty body must not truncate the object.
+                return Err(FsError::NotImplemented);
             }
             if self.upload_id.is_some() {
                 if !self.write_buf.is_empty() {

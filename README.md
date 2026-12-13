@@ -38,6 +38,7 @@ cargo build --release
 | `WEBDAV_PASSWORD`      | yes      | Password clients must present (Basic auth).                        |
 | `BIND_ADDR`            | no       | Listen address; default `0.0.0.0:4918`.                            |
 | `R2_PUBLIC_BASE_URL`   | no       | Public base URL for the bucket. When set, file `GET`s are answered with a `302` redirect here (see [GET redirects](#get-redirects)). Empty/unset disables it. |
+| `MAX_CONNECTIONS`      | no       | Max simultaneous client connections; default `512`. Extra connections wait in the kernel backlog. |
 | `RUST_LOG`             | no       | Log filter, e.g. `info`, `r2_webdav=debug`.                        |
 
 \* Provide **either** `R2_ENDPOINT` or `R2_ACCOUNT_ID`.
@@ -153,6 +154,11 @@ through the server.
 
 - Directory `COPY`/`MOVE` is implemented by copying each object under the prefix. Very large
   single objects are subject to R2's server-side `CopyObject` size limit.
+- R2 objects can only be replaced whole, so partial writes — `PUT` with `Content-Range`
+  and SabreDAV-style `PATCH` (`X-Update-Range`) — are rejected with `501` instead of
+  overwriting the object with the fragment.
+- A client has 30 s to send a complete request head; slower connections are closed.
+  Body streaming is not time-limited.
 - Locking uses a "fake" lock system (enough for macOS/Windows clients to work); locks are
   not persisted or enforced across processes.
 - An interrupted upload aborts its multipart upload to avoid orphaned parts, but configuring

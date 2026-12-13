@@ -19,6 +19,23 @@ pub struct Config {
     /// `<base>/<key>` instead of streaming through this server. `None` (unset
     /// or empty) disables the feature.
     pub public_base_url: Option<String>,
+    /// Maximum number of simultaneously open client connections. Further
+    /// connections wait in the kernel accept backlog until a slot frees up.
+    pub max_connections: usize,
+}
+
+/// Default for `MAX_CONNECTIONS`. Kept well under the common 1024 soft fd
+/// limit, leaving room for the outbound connections to R2.
+const DEFAULT_MAX_CONNECTIONS: usize = 512;
+
+fn parse_max_connections(raw: Option<&str>) -> Result<usize> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_MAX_CONNECTIONS);
+    };
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => anyhow::bail!("MAX_CONNECTIONS must be a positive integer, got {raw:?}"),
+    }
 }
 
 fn required(key: &str) -> Result<String> {
@@ -59,14 +76,28 @@ impl Config {
                 .ok()
                 .map(|s| s.trim().trim_end_matches('/').to_string())
                 .filter(|s| !s.is_empty()),
+            max_connections: parse_max_connections(env::var("MAX_CONNECTIONS").ok().as_deref())?,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::required;
+    use super::{parse_max_connections, required, DEFAULT_MAX_CONNECTIONS};
     use std::env;
+
+    #[test]
+    fn max_connections_default_and_validation() {
+        assert_eq!(
+            parse_max_connections(None).unwrap(),
+            DEFAULT_MAX_CONNECTIONS
+        );
+        assert_eq!(parse_max_connections(Some(" 64 ")).unwrap(), 64);
+        // 0 would block every connection forever; reject it at startup.
+        assert!(parse_max_connections(Some("0")).is_err());
+        assert!(parse_max_connections(Some("many")).is_err());
+        assert!(parse_max_connections(Some("")).is_err());
+    }
 
     // Each test uses a unique env var name so the default parallel test runner
     // cannot race on shared process environment state.

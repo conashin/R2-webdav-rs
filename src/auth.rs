@@ -66,6 +66,7 @@ mod tests {
             password: "s3cret".to_string(),
             bind_addr: "0.0.0.0:4918".to_string(),
             public_base_url: None,
+            max_connections: 512,
         }
     }
 
