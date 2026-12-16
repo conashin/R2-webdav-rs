@@ -18,6 +18,11 @@ R2 has no directories. A directory is modeled as a zero-byte marker object whose
 in `/` (e.g. `photos/`). Listings use `delimiter="/"`, so common prefixes become
 sub-directories and objects become files. The bucket root `/` is always a collection.
 
+Some other R2/S3 WebDAV front-ends mark a directory with a zero-byte object *without* the
+trailing slash (`photos` next to `photos/…`). Such an object is treated as part of the
+directory: it is hidden from listings, `/photos` resolves to the directory, and it is
+removed when the directory is deleted or moved.
+
 ## Build
 
 ```sh

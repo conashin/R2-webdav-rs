@@ -1,5 +1,6 @@
 //! `DavFileSystem` implementation mapping WebDAV operations onto R2 objects.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -62,6 +63,23 @@ impl R2FileSystem {
         Err(FsError::NotFound)
     }
 
+    /// The slash-less twin of a directory prefix (`photos` for `photos/`), when
+    /// it exists as a zero-byte object. Other R2/S3 WebDAV front-ends mark a
+    /// directory that way; next to the real directory it is a shadow of it, not
+    /// a file of its own.
+    async fn dir_shadow(&self, dir_prefix: &str) -> FsResult<Option<String>> {
+        let key = dir_prefix.trim_end_matches('/');
+        if !is_file_key(key) {
+            return Ok(None);
+        }
+        let empty = self
+            .r2
+            .head_opt(key)
+            .await?
+            .is_some_and(|h| h.content_length().unwrap_or(0) == 0);
+        Ok(empty.then(|| key.to_string()))
+    }
+
     /// Server-side copy every `(source, destination)` pair with bounded
     /// concurrency. Returns the first error encountered.
     async fn copy_pairs(&self, pairs: Vec<(String, String)>) -> FsResult<()> {
@@ -76,6 +94,12 @@ impl R2FileSystem {
 }
 
 /// Pair every key under `fprefix` with the same relative key under `tprefix`.
+/// Whether a listed object is only the slash-less marker of a directory that
+/// is listed beside it (see `R2Fs::dir_shadow`).
+fn is_dir_shadow(name: &str, size: i64, dir_names: &HashSet<&str>) -> bool {
+    size == 0 && dir_names.contains(name)
+}
+
 fn rebase_keys(keys: &[String], fprefix: &str, tprefix: &str) -> Vec<(String, String)> {
     keys.iter()
         .map(|k| {
@@ -142,6 +166,11 @@ impl DavFileSystem for R2FileSystem {
             match self.r2.head(&key).await {
                 Ok(h) => {
                     let size = h.content_length().unwrap_or(0).max(0) as u64;
+                    // A zero-byte object that shares its name with a directory
+                    // is a foreign directory marker: answer as the directory.
+                    if size == 0 && self.r2.prefix_exists(&dir_key(&key)).await? {
+                        return self.dir_metadata(&key).await;
+                    }
                     let modified = h.last_modified().map(to_system_time);
                     let etag = h.e_tag().map(String::from);
                     Ok(Box::new(R2MetaData {
@@ -173,8 +202,9 @@ impl DavFileSystem for R2FileSystem {
             let (files, dirs) = self.r2.list_dir(&prefix).await?;
 
             let mut entries: Vec<FsResult<Box<dyn DavDirEntry>>> = Vec::new();
+            let mut dir_names: HashSet<&str> = HashSet::new();
 
-            for cp in dirs {
+            for cp in &dirs {
                 if let Some(p) = cp.prefix() {
                     let name = p
                         .strip_prefix(prefix.as_str())
@@ -183,6 +213,7 @@ impl DavFileSystem for R2FileSystem {
                     if name.is_empty() {
                         continue;
                     }
+                    dir_names.insert(name);
                     entries.push(Ok(Box::new(R2DirEntry {
                         name: name.as_bytes().to_vec(),
                         meta: R2MetaData::dir(),
@@ -198,6 +229,9 @@ impl DavFileSystem for R2FileSystem {
                 }
                 let name = k.strip_prefix(prefix.as_str()).unwrap_or(k);
                 if name.is_empty() || name.ends_with('/') {
+                    continue;
+                }
+                if is_dir_shadow(name, obj.size().unwrap_or(0), &dir_names) {
                     continue;
                 }
                 let meta = R2MetaData {
@@ -253,6 +287,8 @@ impl DavFileSystem for R2FileSystem {
                 .iter()
                 .filter_map(|o| o.key().map(String::from))
                 .collect();
+            // A foreign slash-less marker would otherwise resurface as a file.
+            keys.extend(self.dir_shadow(&dk).await?);
             if !keys.iter().any(|k| k == &dk) {
                 keys.push(dk);
             }
@@ -295,7 +331,7 @@ impl DavFileSystem for R2FileSystem {
             if objs.is_empty() {
                 return Err(FsError::NotFound);
             }
-            let keys: Vec<String> = objs
+            let mut keys: Vec<String> = objs
                 .iter()
                 .filter_map(|o| o.key().map(String::from))
                 .collect();
@@ -312,6 +348,9 @@ impl DavFileSystem for R2FileSystem {
                 }
                 return Err(e);
             }
+            // Drop a foreign slash-less marker with the source, or it would
+            // stay behind as an empty file under the old name.
+            keys.extend(self.dir_shadow(&fprefix).await?);
             self.r2.delete_many(&keys).await
         })
     }
@@ -346,7 +385,16 @@ impl DavFileSystem for R2FileSystem {
 
 #[cfg(test)]
 mod tests {
-    use super::rebase_keys;
+    use super::{is_dir_shadow, rebase_keys};
+    use std::collections::HashSet;
+
+    #[test]
+    fn only_an_empty_object_beside_its_directory_is_a_shadow() {
+        let dirs: HashSet<&str> = ["Apps"].into();
+        assert!(is_dir_shadow("Apps", 0, &dirs));
+        assert!(!is_dir_shadow("Apps", 5, &dirs));
+        assert!(!is_dir_shadow("notes", 0, &dirs));
+    }
 
     #[test]
     fn rebase_keys_keeps_relative_paths_and_the_marker() {
