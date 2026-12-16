@@ -44,10 +44,10 @@ impl R2FileSystem {
     /// failing that, the presence of any object under the prefix.
     async fn dir_metadata(&self, key: &str) -> FsResult<Box<dyn DavMetaData>> {
         let dk = dir_key(key);
-        // Probe the explicit marker and list the prefix concurrently; the marker
-        // gives us an mtime, the listing catches marker-less directories.
-        let (head, listing) = tokio::join!(self.r2.head(&dk), self.r2.list_dir(&dk));
-        if let Ok(h) = head {
+        // Probe the explicit marker and the prefix concurrently; the marker
+        // gives us an mtime, the prefix probe catches marker-less directories.
+        let (head, exists) = tokio::join!(self.r2.head_opt(&dk), self.r2.prefix_exists(&dk));
+        if let Some(h) = head? {
             let modified = h.last_modified().map(to_system_time);
             return Ok(Box::new(R2MetaData {
                 len: 0,
@@ -56,23 +56,15 @@ impl R2FileSystem {
                 etag: None,
             }));
         }
-        let (files, dirs) = listing?;
-        if !files.is_empty() || !dirs.is_empty() {
+        if exists? {
             return Ok(Box::new(R2MetaData::dir()));
         }
         Err(FsError::NotFound)
     }
 
-    /// Server-side copy every `keys` entry from under `fprefix` to `tprefix`,
-    /// with bounded concurrency. Returns the first error encountered.
-    async fn copy_keys(&self, keys: &[String], fprefix: &str, tprefix: &str) -> FsResult<()> {
-        let pairs: Vec<(String, String)> = keys
-            .iter()
-            .map(|k| {
-                let rel = k.strip_prefix(fprefix).unwrap_or(k);
-                (k.clone(), format!("{tprefix}{rel}"))
-            })
-            .collect();
+    /// Server-side copy every `(source, destination)` pair with bounded
+    /// concurrency. Returns the first error encountered.
+    async fn copy_pairs(&self, pairs: Vec<(String, String)>) -> FsResult<()> {
         stream::iter(pairs)
             .map(|(src, dst)| async move { self.r2.copy(&src, &dst).await })
             .buffer_unordered(COPY_CONCURRENCY)
@@ -81,6 +73,16 @@ impl R2FileSystem {
             .into_iter()
             .collect()
     }
+}
+
+/// Pair every key under `fprefix` with the same relative key under `tprefix`.
+fn rebase_keys(keys: &[String], fprefix: &str, tprefix: &str) -> Vec<(String, String)> {
+    keys.iter()
+        .map(|k| {
+            let rel = k.strip_prefix(fprefix).unwrap_or(k);
+            (k.clone(), format!("{tprefix}{rel}"))
+        })
+        .collect()
 }
 
 impl DavFileSystem for R2FileSystem {
@@ -96,7 +98,7 @@ impl DavFileSystem for R2FileSystem {
             }
 
             if options.write {
-                if options.create_new && self.r2.head(&key).await.is_ok() {
+                if options.create_new && self.r2.head_opt(&key).await?.is_some() {
                     return Err(FsError::Exists);
                 }
                 // R2 objects are immutable: only whole-object replacement is
@@ -104,7 +106,12 @@ impl DavFileSystem for R2FileSystem {
                 // so the file refuses the write instead of clobbering the
                 // object with just the fragment.
                 let partial = options.append || !options.truncate;
-                Ok(Box::new(R2File::new_write(self.r2.clone(), key, partial)) as Box<dyn DavFile>)
+                Ok(Box::new(R2File::new_write(
+                    self.r2.clone(),
+                    key,
+                    partial,
+                    options.size,
+                )) as Box<dyn DavFile>)
             } else {
                 let head = self.r2.head(&key).await?;
                 let size = head.content_length().unwrap_or(0).max(0) as u64;
@@ -218,8 +225,8 @@ impl DavFileSystem for R2FileSystem {
                 return Err(FsError::Forbidden);
             }
             // Fail if a directory or a file already exists at this path.
-            let (dir_exists, file_exists) = tokio::join!(self.r2.head(&dk), self.r2.head(&key));
-            if dir_exists.is_ok() || file_exists.is_ok() {
+            let (dir, file) = tokio::join!(self.r2.head_opt(&dk), self.r2.head_opt(&key));
+            if dir?.is_some() || file?.is_some() {
                 return Err(FsError::Exists);
             }
             self.r2.put(&dk, Bytes::new()).await
@@ -262,7 +269,7 @@ impl DavFileSystem for R2FileSystem {
             // is a directory (dav-server appends the slash for collections);
             // its `dir/` marker object answers HEAD too, so it must not be
             // mistaken for a file or only the marker would be moved.
-            if is_file_key(&fk) && self.r2.head(&fk).await.is_ok() {
+            if is_file_key(&fk) && self.r2.head_opt(&fk).await?.is_some() {
                 // A file can only be moved onto a file path. `metadata()`
                 // resolves `dst/` as a directory only, so dav-server's
                 // Overwrite check never sees a file `dst` behind it; mapping
@@ -292,7 +299,19 @@ impl DavFileSystem for R2FileSystem {
                 .iter()
                 .filter_map(|o| o.key().map(String::from))
                 .collect();
-            self.copy_keys(&keys, &fprefix, &tprefix).await?;
+            let pairs = rebase_keys(&keys, &fprefix, &tprefix);
+            let copied: Vec<String> = pairs.iter().map(|(_, dst)| dst.clone()).collect();
+            if let Err(e) = self.copy_pairs(pairs).await {
+                // R2 has no atomic rename. The source is still complete, so
+                // undo the half-made destination (best effort) and report the
+                // failure, rather than leave two partial trees. The destination
+                // did not exist before: dav-server removes it ahead of an
+                // overwriting MOVE.
+                if self.r2.delete_many(&copied).await.is_err() {
+                    tracing::error!(%tprefix, "rollback of a failed directory move was incomplete");
+                }
+                return Err(e);
+            }
             self.r2.delete_many(&keys).await
         })
     }
@@ -302,7 +321,7 @@ impl DavFileSystem for R2FileSystem {
             let fk = path_to_key(from);
             let tk = path_to_key(to);
 
-            if is_file_key(&fk) && self.r2.head(&fk).await.is_ok() {
+            if is_file_key(&fk) && self.r2.head_opt(&fk).await?.is_some() {
                 if !is_file_key(&tk) {
                     return Err(FsError::Forbidden);
                 }
@@ -319,7 +338,22 @@ impl DavFileSystem for R2FileSystem {
                 .iter()
                 .filter_map(|o| o.key().map(String::from))
                 .collect();
-            self.copy_keys(&keys, &fprefix, &tprefix).await
+            self.copy_pairs(rebase_keys(&keys, &fprefix, &tprefix))
+                .await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rebase_keys;
+
+    #[test]
+    fn rebase_keys_keeps_relative_paths_and_the_marker() {
+        let keys = vec!["a/".to_string(), "a/x".to_string(), "a/b/y".to_string()];
+        let pairs = rebase_keys(&keys, "a/", "z/");
+        let dst: Vec<&str> = pairs.iter().map(|(_, d)| d.as_str()).collect();
+        assert_eq!(dst, ["z/", "z/x", "z/b/y"]);
+        assert_eq!(pairs[2].0, "a/b/y");
     }
 }
